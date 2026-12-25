@@ -1,0 +1,3 @@
+# Retrieval evaluation cases: relevant = expected doc ids in the corpus
+{"id":"pgvector-query","query":"semantic vector search in postgres","source":"docs","relevant":["doc-pgvector"],"k":5}
+{"id":"kafka-groups","query":"distribute partitions across consumer instances","source":"docs","relevant":["doc-kafka"],"k":5}

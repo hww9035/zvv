@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: retrieval
+  namespace: zvv
+  labels:
+    app: retrieval
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: retrieval
+  template:
+    metadata:
+      labels:
+        app: retrieval
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: retrieval
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: retrieval
+          image: zvv:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/app/retrieval"]
+          ports:
+            - name: http
+              containerPort: 8088
+          env:
+            - name: ZVV_CONFIG
+              value: /etc/zvv/config.yaml
+          envFrom:
+            - secretRef:
+                name: zvv-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/zvv
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: config
+          configMap:
+            name: zvv-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: retrieval
+  namespace: zvv
+  labels:
+    app: retrieval
+spec:
+  selector:
+    app: retrieval
+  ports:
+    - name: http
+      port: 8088
+      targetPort: http

@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: zvv-allow
+  namespace: zvv
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector: {}
+  egress:
+    - to:
+        - podSelector: {}
+    # DNS
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # LLM provider APIs and OTLP collector (TLS / gRPC)
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 4317

@@ -1,0 +1,108 @@
+# ZVV example config. Copy to config.yaml or point ZVV_CONFIG at it.
+# ${VAR} placeholders are expanded from environment variables.
+env: dev
+
+gateway:
+  addr: ":8081"
+  rate_limit:
+    rps: 50
+    burst: 100
+
+worker:
+  health_addr: ":8087"
+  concurrency: 4
+  lease_ttl: 2m
+  heartbeat_interval: 15s
+  run_timeout: 15m
+  max_steps: 40
+  max_cost_usd: 5
+  max_input_tokens: 2000000
+  max_output_tokens: 200000
+  auto_approve: false             # approve RiskConfirm tools (e.g. MCP) without a human
+
+postgres:
+  dsn: "postgres://postgres:123456@localhost:5432/postgres?sslmode=disable"
+  max_conns: 20
+
+redis:
+  addr: "localhost:6379"
+  password: ""
+  db: 0
+
+kafka:
+  brokers: ["localhost:9092"]
+  task_topic: agent.tasks
+  event_topic: agent.events
+  dlq_topic: agent.tasks.dlq
+  worker_group: agent-worker
+
+llm:
+  default_model: deepseek-flash
+  timeout: 2m
+  max_retries: 2
+  providers:
+    anthropic:
+      type: anthropic
+      base_url: "https://api.anthropic.com"
+      api_key: "${ANTHROPIC_API_KEY}"
+    openai:
+      type: openai
+      base_url: "https://api.openai.com/v1"
+      api_key: "${OPENAI_API_KEY}"
+    deepseek:
+      type: openai
+      base_url: "https://api.deepseek.com/v1"
+      api_key: "${DEEPSEEK_API_KEY}"
+    qwen:                         # 通义千问（DashScope OpenAI 兼容模式）
+      type: openai
+      base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      api_key: "${DASHSCOPE_API_KEY}"
+    kimi:                         # Moonshot Kimi（OpenAI 兼容）
+      type: openai
+      base_url: "https://api.moonshot.cn/v1"
+      api_key: "${MOONSHOT_API_KEY}"
+    gemini:                       # Google Gemini（OpenAI 兼容端点）
+      type: openai
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+      api_key: "${GEMINI_API_KEY}"
+  fallbacks:
+    claude-sonnet-4-6: ["gpt-4.1", "deepseek-flash"]
+    gpt-4.1: ["claude-sonnet-4-6", "deepseek-flash"]
+    deepseek-flash: ["gpt-4o-mini"]
+    deepseek-v4-pro: ["deepseek-flash"]
+    qwen-max: ["qwen-plus", "deepseek-flash"]
+    qwen-plus: ["qwen-max", "deepseek-flash"]
+    kimi-k2-turbo-preview: ["qwen-plus", "deepseek-flash"]
+    gemini-2.5-pro: ["gemini-2.5-flash", "gpt-4.1"]
+    gemini-2.5-flash: ["gpt-4o-mini"]
+
+embedding:
+  provider: hash                  # hash | openai
+  model: text-embedding-3-small
+  base_url: "https://api.openai.com/v1"
+  api_key: "${OPENAI_API_KEY}"
+  dim: 1536
+
+retrieval:
+  addr: ":8088"
+  service_url: "http://localhost:8088"   # leave empty to disable retrieval tools in workers
+  top_k: 8
+  rerank_weight: 0.15
+  enable_feedback: true
+
+sandbox:
+  driver: docker
+  image: "zvv-sandbox-go:1.27"
+  work_root: "/tmp/zvv-sandbox"
+  default_timeout: 2m
+  memory_mb: 1024
+  cpu_cores: 1
+  pids_limit: 256
+  network_disabled: true
+
+observability:
+  enabled: false
+  service_name: "zvv"
+  service_version: "0.1.0"
+  otlp_endpoint: "localhost:4317"
+  sample_ratio: 1.0

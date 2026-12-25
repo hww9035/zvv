@@ -1,0 +1,4 @@
+# Coding agent evaluation cases (one JSON object per line)
+{"id":"create-hello","agent":"coding","prompt":"Create a file named hello.txt in the workspace containing exactly: hello world. Then read it back to confirm.","grader":{"type":"contains","contains":["hello.txt","hello world"]},"metadata":{"tags":["smoke","file-ops"]}}
+{"id":"write-and-test","agent":"coding","prompt":"Create a Go module with a package that adds two integers, write a unit test for it, and run the tests until they pass. Summarize the result.","grader":{"type":"tool_used","tool":"run_tests"},"metadata":{"tags":["go","verification"]}}
+{"id":"explain-and-fix","agent":"coding","prompt":"If the workspace already contains code, inspect it, run its tests, and fix any failing test. If it is empty, say there is nothing to test and finish.","grader":{"type":"regex","pattern":"(?i)(pass|nothing|empty|no code)"},"metadata":{"tags":["repair"]}}

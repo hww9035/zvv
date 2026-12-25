@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-worker
+  namespace: zvv
+  labels:
+    app: agent-worker
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: agent-worker
+  template:
+    metadata:
+      labels:
+        app: agent-worker
+    spec:
+      # Spread workers across nodes for HA. Leases in Postgres allow another
+      # worker to take over a run if this node fails.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: agent-worker
+                topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: agent-worker
+          image: zvv:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/app/agent-worker"]
+          ports:
+            - name: health
+              containerPort: 8087
+          env:
+            - name: ZVV_CONFIG
+              value: /etc/zvv/config.yaml
+          envFrom:
+            - secretRef:
+                name: zvv-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/zvv
+              readOnly: true
+            # Local Docker sandbox driver: the node's Docker daemon is used to
+            # launch isolated one-shot containers. For clusters without Docker,
+            # replace this with a Kubernetes Job based sandbox driver.
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
+            - name: sandbox-data
+              mountPath: /var/lib/zvv/sandbox
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: zvv-config
+        - name: docker-sock
+          hostPath:
+            path: /var/run/docker.sock
+            type: Socket
+        - name: sandbox-data
+          hostPath:
+            path: /var/lib/zvv/sandbox
+            type: DirectoryOrCreate
