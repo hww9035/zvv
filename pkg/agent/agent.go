@@ -107,6 +107,7 @@ type Deps struct {
 	Memory    memory.Store
 	Retrieval retrieval.Client
 	Agents    Resolver
+	SubRuns   SubRunStore // 子运行生命周期持久化，未注入时子 Agent 不落库、不可续跑
 }
 
 // Factory 根据依赖集合构造一个 Agent 实例。

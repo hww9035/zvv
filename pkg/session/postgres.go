@@ -146,9 +146,9 @@ func (s *PostgresStore) CreateRun(ctx context.Context, r *Run) error {
 		return fmt.Errorf("marshal usage: %w", err)
 	}
 	_, err = s.pool.Exec(ctx,
-		`INSERT INTO runs (id, session_id, tenant_id, agent, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		r.ID, r.SessionID, r.TenantID, r.Agent, string(r.Status), r.Prompt, r.Output, r.Error,
+		`INSERT INTO runs (id, session_id, tenant_id, agent, parent_run_id, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		r.ID, r.SessionID, r.TenantID, r.Agent, r.ParentRunID, string(r.Status), r.Prompt, r.Output, r.Error,
 		usage, r.CostUSD, r.Steps, r.CreatedAt, r.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create run: %w", err)
@@ -164,9 +164,9 @@ func (s *PostgresStore) GetRun(ctx context.Context, id string) (*Run, error) {
 		usageRaw []byte
 	)
 	err := s.pool.QueryRow(ctx,
-		`SELECT id, session_id, tenant_id, agent, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at
+		`SELECT id, session_id, tenant_id, agent, parent_run_id, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at
 		 FROM runs WHERE id=$1`, id).
-		Scan(&out.ID, &out.SessionID, &out.TenantID, &out.Agent, &status, &out.Prompt, &out.Output,
+		Scan(&out.ID, &out.SessionID, &out.TenantID, &out.Agent, &out.ParentRunID, &status, &out.Prompt, &out.Output,
 			&out.Error, &usageRaw, &out.CostUSD, &out.Steps, &out.CreatedAt, &out.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -200,7 +200,7 @@ func (s *PostgresStore) UpdateRun(ctx context.Context, r *Run) error {
 // ListRuns 按创建时间升序列出会话的全部运行。
 func (s *PostgresStore) ListRuns(ctx context.Context, sessionID string) ([]*Run, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, session_id, tenant_id, agent, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at
+		`SELECT id, session_id, tenant_id, agent, parent_run_id, status, prompt, output, error, usage, cost_usd, steps, created_at, updated_at
 		 FROM runs WHERE session_id=$1 ORDER BY created_at ASC`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list runs: %w", err)
@@ -213,7 +213,7 @@ func (s *PostgresStore) ListRuns(ctx context.Context, sessionID string) ([]*Run,
 			status   string
 			usageRaw []byte
 		)
-		if err := rows.Scan(&r.ID, &r.SessionID, &r.TenantID, &r.Agent, &status, &r.Prompt, &r.Output,
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.TenantID, &r.Agent, &r.ParentRunID, &status, &r.Prompt, &r.Output,
 			&r.Error, &usageRaw, &r.CostUSD, &r.Steps, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan run: %w", err)
 		}
@@ -389,7 +389,8 @@ func (s *PostgresStore) DeleteEventsByRun(ctx context.Context, runID string) err
 	return nil
 }
 
-// TenantUsageSince 聚合某租户自 since 起创建的运行的 token 用量字段，无记录时各字段为 0。
+// TenantUsageSince 聚合某租户自 since 起创建的顶层运行（parent_run_id 为空）的 token 用量字段，
+// 无记录时各字段为 0；子运行用量已并入父运行，此处排除以免双计。
 func (s *PostgresStore) TenantUsageSince(ctx context.Context, tenantID string, since time.Time) (llm.Usage, error) {
 	var u llm.Usage
 	err := s.pool.QueryRow(ctx,
@@ -397,7 +398,7 @@ func (s *PostgresStore) TenantUsageSince(ctx context.Context, tenantID string, s
 		        COALESCE(SUM((usage->>'output_tokens')::bigint),0),
 		        COALESCE(SUM((usage->>'cache_read_tokens')::bigint),0),
 		        COALESCE(SUM((usage->>'cache_write_tokens')::bigint),0)
-		 FROM runs WHERE tenant_id=$1 AND created_at >= $2`, tenantID, since).
+		 FROM runs WHERE tenant_id=$1 AND created_at >= $2 AND parent_run_id = ''`, tenantID, since).
 		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
 	if err != nil {
 		return u, fmt.Errorf("tenant usage since: %w", err)

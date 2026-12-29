@@ -44,9 +44,11 @@ func (f *fakeGateway) ChatStream(_ context.Context, req *llm.Request) (<-chan ll
 	return ch, nil
 }
 
-func (f *fakeGateway) DefaultModel() string          { return "fake-model" }
-func (f *fakeGateway) Models() []string              { return []string{"fake-model"} }
-func (f *fakeGateway) Route(string) (llm.ModelRoute, error) { return llm.ModelRoute{Model: "fake-model"}, nil }
+func (f *fakeGateway) DefaultModel() string { return "fake-model" }
+func (f *fakeGateway) Models() []string     { return []string{"fake-model"} }
+func (f *fakeGateway) Route(string) (llm.ModelRoute, error) {
+	return llm.ModelRoute{Model: "fake-model"}, nil
+}
 
 func newRegistryWithEcho(t *testing.T) *toolcall.Manager {
 	t.Helper()
@@ -184,6 +186,156 @@ func TestLoopBudgetExceeded(t *testing.T) {
 	}
 	if len(gw.requests) != 2 {
 		t.Errorf("expected 2 model calls, got %d", len(gw.requests))
+	}
+}
+
+// newRegistryWithSubUsage 构造一个回报子运行用量的工具，模拟 spawn_agent 的 Metadata 约定。
+func newRegistryWithSubUsage(t *testing.T, subUsage llm.Usage, subCost float64) *toolcall.Manager {
+	t.Helper()
+	m := toolcall.NewManager(toolcall.ManagerOptions{})
+	err := m.Register(context.Background(), toolcall.Tool{
+		Name:        "spawn",
+		Description: "spawn sub-agent",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(_ context.Context, _ toolcall.Call) (*toolcall.Result, error) {
+			return &toolcall.Result{
+				Content: "sub report",
+				Metadata: map[string]any{
+					MetaUsageKey: subUsage,
+					MetaCostKey:  subCost,
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("register spawn: %v", err)
+	}
+	return m
+}
+
+func TestLoopMergesSubRunUsage(t *testing.T) {
+	gw := &fakeGateway{responses: []*llm.Response{
+		{
+			ID: "r1", Model: "fake-model", StopReason: llm.StopReasonToolUse,
+			Content: []llm.ContentBlock{llm.ToolUseBlock("c1", "spawn", json.RawMessage(`{}`))},
+			Usage:   llm.Usage{InputTokens: 10, OutputTokens: 5}, CostUSD: 0.001,
+		},
+		{
+			ID: "r2", Model: "fake-model", StopReason: llm.StopReasonEndTurn,
+			Content: []llm.ContentBlock{llm.TextBlock("final answer")},
+			Usage:   llm.Usage{InputTokens: 20, OutputTokens: 10}, CostUSD: 0.002,
+		},
+	}}
+	reg := newRegistryWithSubUsage(t, llm.Usage{InputTokens: 100, OutputTokens: 50}, 0.5)
+	loop := NewLoop(gw, reg, nil)
+
+	var checkpoints []Checkpoint
+	rc := &RunContext{
+		Input: RunInput{
+			TenantID: "t1", SessionID: "s1", RunID: "run1", Agent: "test",
+			Prompt: "delegate", Model: "fake-model",
+			Budget: Budget{MaxSteps: 5, MaxCostUSD: 1},
+		},
+		Checkpoint: func(_ context.Context, cp Checkpoint) error {
+			checkpoints = append(checkpoints, cp)
+			return nil
+		},
+	}
+	res, err := loop.Run(context.Background(), rc, LoopConfig{Model: "fake-model"})
+	if err != nil {
+		t.Fatalf("loop run: %v", err)
+	}
+	if res.Status != RunStatusCompleted || res.Steps != 2 {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+	if res.Usage.InputTokens != 130 || res.Usage.OutputTokens != 65 {
+		t.Errorf("usage should include sub-run usage, got %#v", res.Usage)
+	}
+	if res.CostUSD < 0.5029 || res.CostUSD > 0.5031 {
+		t.Errorf("cost should include sub-run cost, got %v", res.CostUSD)
+	}
+	if len(checkpoints) == 0 || checkpoints[len(checkpoints)-1].Usage.InputTokens != 130 {
+		t.Errorf("checkpoint should persist merged usage, got %#v", checkpoints)
+	}
+}
+
+func TestLoopBudgetExceededBySubRunUsage(t *testing.T) {
+	gw := &fakeGateway{responses: []*llm.Response{
+		{
+			ID: "r1", Model: "fake-model", StopReason: llm.StopReasonToolUse,
+			Content: []llm.ContentBlock{llm.ToolUseBlock("c1", "spawn", json.RawMessage(`{}`))},
+			Usage:   llm.Usage{InputTokens: 10, OutputTokens: 5}, CostUSD: 0.1,
+		},
+		{
+			ID: "r2", Model: "fake-model", StopReason: llm.StopReasonEndTurn,
+			Content: []llm.ContentBlock{llm.TextBlock("should not be reached")},
+		},
+	}}
+	reg := newRegistryWithSubUsage(t, llm.Usage{InputTokens: 500, OutputTokens: 200}, 0.5)
+	loop := NewLoop(gw, reg, nil)
+	rc := &RunContext{
+		Input: RunInput{
+			TenantID: "t1", SessionID: "s1", RunID: "run1", Agent: "test",
+			Prompt: "delegate", Model: "fake-model",
+			Budget: Budget{MaxSteps: 5, MaxCostUSD: 0.4},
+		},
+	}
+	_, err := loop.Run(context.Background(), rc, LoopConfig{Model: "fake-model"})
+	var be *BudgetExceededError
+	if !errors.As(err, &be) {
+		t.Fatalf("expected BudgetExceededError, got %v", err)
+	}
+	if len(gw.requests) != 1 {
+		t.Errorf("expected loop to stop before second model call, got %d requests", len(gw.requests))
+	}
+}
+
+func TestLoopInjectsToolPosition(t *testing.T) {
+	type pos struct{ step, idx int }
+	var got []pos
+	m := toolcall.NewManager(toolcall.ManagerOptions{})
+	err := m.Register(context.Background(), toolcall.Tool{
+		Name:        "pos",
+		Description: "record position",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Handler: func(ctx context.Context, _ toolcall.Call) (*toolcall.Result, error) {
+			env := toolcall.EnvFrom(ctx)
+			step, _ := env.Extra[ExtraStepKey].(int)
+			idx, _ := env.Extra[ExtraToolIndexKey].(int)
+			got = append(got, pos{step: step, idx: idx})
+			return &toolcall.Result{Content: "ok"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("register pos: %v", err)
+	}
+	gw := &fakeGateway{responses: []*llm.Response{
+		{
+			ID: "r1", Model: "fake-model", StopReason: llm.StopReasonToolUse,
+			Content: []llm.ContentBlock{
+				llm.ToolUseBlock("c1", "pos", json.RawMessage(`{}`)),
+				llm.ToolUseBlock("c2", "pos", json.RawMessage(`{}`)),
+			},
+		},
+		{
+			ID: "r2", Model: "fake-model", StopReason: llm.StopReasonEndTurn,
+			Content: []llm.ContentBlock{llm.TextBlock("done")},
+		},
+	}}
+	loop := NewLoop(gw, m, nil)
+	env := &toolcall.ExecEnv{TenantID: "t1", SessionID: "s1", RunID: "run1", Agent: "test"}
+	ctx := toolcall.WithEnv(context.Background(), env)
+	rc := &RunContext{
+		Input: RunInput{
+			TenantID: "t1", SessionID: "s1", RunID: "run1", Agent: "test",
+			Prompt: "p", Model: "fake-model", Budget: Budget{MaxSteps: 5},
+		},
+	}
+	if _, err := loop.Run(ctx, rc, LoopConfig{Model: "fake-model"}); err != nil {
+		t.Fatalf("loop run: %v", err)
+	}
+	if len(got) != 2 || got[0] != (pos{step: 1, idx: 0}) || got[1] != (pos{step: 1, idx: 1}) {
+		t.Errorf("injected positions = %#v, want [{1 0} {1 1}]", got)
 	}
 }
 

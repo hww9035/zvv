@@ -68,7 +68,8 @@ func usage() {
 }
 
 // costReport 实现 cost 子命令：按 -since 时间窗口查询 runs 表，
-// 按 tenant_id 与 agent 聚合运行数、完成/失败数、token 用量与成本，输出表格与总计。
+// 按 tenant_id 与 agent 聚合顶层运行（不含子运行，子用量已并入父运行）的运行数、
+// 完成/失败数、token 用量与成本，输出表格与总计。
 func costReport(args []string) error {
 	fs := flag.NewFlagSet("cost", flag.ExitOnError)
 	since := fs.Duration("since", 24*time.Hour, "time window to aggregate")
@@ -95,7 +96,7 @@ func costReport(args []string) error {
 		        COALESCE(SUM((usage->>'input_tokens')::bigint),0) AS input_tokens,
 		        COALESCE(SUM((usage->>'output_tokens')::bigint),0) AS output_tokens,
 		        COALESCE(SUM(cost_usd),0) AS cost_usd
-		 FROM runs WHERE created_at >= $1
+		 FROM runs WHERE created_at >= $1 AND parent_run_id = ''
 		 GROUP BY tenant_id, agent
 		 ORDER BY cost_usd DESC`, time.Now().UTC().Add(-*since))
 	if err != nil {
@@ -158,6 +159,18 @@ func replay(args []string) error {
 	}
 
 	if *fresh {
+		// 级联清理子运行（ID 以 <parent>-sub- 为前缀，含嵌套）的检查点、事件与 runs 记录，
+		// 确保从头重跑时不会命中已完成的旧子运行结果。
+		subPattern := run.ID + "-sub-%"
+		if _, err := store.Pool().Exec(ctx, `DELETE FROM run_checkpoints WHERE run_id LIKE $1`, subPattern); err != nil {
+			return fmt.Errorf("delete sub-run checkpoints: %w", err)
+		}
+		if _, err := store.Pool().Exec(ctx, `DELETE FROM session_events WHERE run_id LIKE $1`, subPattern); err != nil {
+			return fmt.Errorf("delete sub-run events: %w", err)
+		}
+		if _, err := store.Pool().Exec(ctx, `DELETE FROM runs WHERE id LIKE $1`, subPattern); err != nil {
+			return fmt.Errorf("delete sub-runs: %w", err)
+		}
 		if err := store.DeleteCheckpoint(ctx, run.ID); err != nil {
 			return err
 		}

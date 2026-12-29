@@ -125,6 +125,9 @@ func New(cfg Config, deps Deps, logger *slog.Logger) *Runtime {
 	r.deps.Agents = resolverFunc(func(name string) (agent.Agent, error) {
 		return agent.Build(name, r.deps)
 	})
+	if deps.Store != nil {
+		r.deps.SubRuns = &subRunStore{store: deps.Store}
+	}
 	return r
 }
 
@@ -613,7 +616,7 @@ func (r *Runtime) mergeBudget(b agent.Budget) agent.Budget {
 	return out
 }
 
-// loadSessionHistory 汇总会话内其他运行的检查点消息作为历史，最多保留最近 60 条，
+// loadSessionHistory 汇总会话内其他顶层运行的检查点消息作为历史（跳过子运行），最多保留最近 60 条，
 // 并裁剪到以纯用户文本消息开头，避免拆分 tool_use/tool_result 配对；加载失败返回错误。
 func (r *Runtime) loadSessionHistory(ctx context.Context, sessionID, currentRunID string) ([]llm.Message, error) {
 	runs, err := r.store.ListRuns(ctx, sessionID)
@@ -622,7 +625,7 @@ func (r *Runtime) loadSessionHistory(ctx context.Context, sessionID, currentRunI
 	}
 	var all []llm.Message
 	for _, run := range runs {
-		if run.ID == currentRunID {
+		if run.ID == currentRunID || run.ParentRunID != "" {
 			continue
 		}
 		cp, err := r.store.LoadCheckpoint(ctx, run.ID)

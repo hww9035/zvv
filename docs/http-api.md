@@ -52,7 +52,7 @@
 
 #### `GET /api/v1/sessions/:id` — 会话详情
 
-响应：`200 {"session":{...},"runs":[{...},...]}`；不存在或非自有返回 `404 not_found`。
+响应：`200 {"session":{...},"runs":[{...},...]}`；`runs` 按创建时间升序包含顶层运行与子运行（子运行带 `parent_run_id`）；不存在或非自有返回 `404 not_found`。
 
 #### `GET /api/v1/sessions/:id/events` — 会话事件
 
@@ -198,14 +198,14 @@ go run ./cmd/agentctl mcp delete -name <name>
 | 参数 | 说明 |
 | --- | --- |
 | `-run <run_id>` | 必填，目标 run |
-| `-fresh` | 丢弃 checkpoint 与该 run 的旧事件，清空 steps/output/error 从头重跑（默认复用 checkpoint 续跑） |
+| `-fresh` | 丢弃 checkpoint 与该 run 的旧事件（并级联清理以 `<run_id>-sub-` 为前缀的子运行行/checkpoint/事件），清空 steps/output/error 从头重跑（默认复用 checkpoint 续跑） |
 | `-model <alias>` | 覆盖重跑使用的模型别名 |
 
 行为：读取 run →（可选清理）→ 重置状态为 `queued` → 确保 Kafka 任务 topic 存在 → 以原 prompt/预算发布 `agent.Task` 到 `agent.tasks`（headers 带 `run_id`、`replay=true`，metadata 记录 `replayed_at`/`replay_id`），由 worker 消费执行。适用于模型故障恢复、DLQ 排查后重放、人工介入。
 
 ### `agentctl cost` — 成本报表
 
-按 `-since` 时间窗口（默认 24h）聚合 `runs` 表，按 `tenant_id` + `agent` 输出：runs 数、completed/failed 数、input/output token 总量、cost_usd，并在末尾打印总计。用于对账与配额评估。
+按 `-since` 时间窗口（默认 24h）聚合 `runs` 表，按 `tenant_id` + `agent` 输出：runs 数、completed/failed 数、input/output token 总量、cost_usd，并在末尾打印总计。仅统计顶层运行（排除 `parent_run_id` 非空的子运行，子用量已并入父运行，避免双计）。用于对账与配额评估。
 
 ## 6. 评测器：`evaluator`
 

@@ -13,7 +13,7 @@ agent.run                     # runtime.execute，attributes: zvv.session_id / z
 
 - HTTP 入口（gateway / retrieval）由 `otelgin` 自动生成 HTTP span。
 - provider 的每次请求都由 gateway 包裹；重试与 fallback 在同一个 `llm.chat` span 内记录失败（`span.RecordError`）。
-- 子 Agent（explorer）通过 `spawn_agent` 工具在同一进程内执行，其事件使用独立子 run id（`<parent>-sub-xxxx`）落库，与父 run 上下文隔离。
+- 子 Agent（explorer）通过 `spawn_agent` 工具在同一进程内执行，其事件使用独立子 run id（`<parent>-sub-xxxx`）落库，与父 run 上下文隔离；子运行 usage/cost 经工具 `Result.Metadata`（`agent.MetaUsageKey`/`agent.MetaCostKey`）回报，由父 Loop 累加进父 run 的 `runs.usage`/`runs.cost_usd`（`llm.usage` 事件仍各按子 run id 单独上报）。
 
 ## Metrics（OTel Meter）
 
@@ -27,7 +27,7 @@ agent.run                     # runtime.execute，attributes: zvv.session_id / z
 | `agent_run_duration_ms` | histogram | agent, status | 任务端到端耗时 |
 | `http_requests_total` / `http_request_duration_seconds` | counter / histogram | gin 中间件（示例工程） | HTTP 入口 |
 
-数据落库维度（Postgres）：`sessions`、`runs`（含 usage/cost/steps/状态）、`session_events`（按 seq）、`run_checkpoints`、`tool_audit`、`task_leases`、`retrieval_queries`、`retrieval_feedback`。
+数据落库维度（Postgres）：`sessions`、`runs`（含 usage/cost/steps/状态与 `parent_run_id`；子运行也落行）、`session_events`（按 seq）、`run_checkpoints`（含子运行断点）、`tool_audit`、`task_leases`、`retrieval_queries`、`retrieval_feedback`。
 
 ## 成本与 Token 计量
 
@@ -35,9 +35,9 @@ agent.run                     # runtime.execute，attributes: zvv.session_id / z
   - 统一把各家 usage 归一化为 `Usage{InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens}`（Anthropic 的 cache read/create 并入 input 统计，成本按 `CacheReadCostPerMTok` 单独计价）；
   - 每次响应按 `ModelRoute.CostUSD(usage)` 计算费用并写回 `Response.CostUSD`；
   - 通过 `llm.usage` 事件、`runs.usage` / `runs.cost_usd` 落库，并上报 above metrics。
-- Budget：`worker.max_cost_usd` / `max_input_tokens` / `max_output_tokens` / `max_steps` 在 Agent Loop 每次模型调用前检查，超限以 `budget_exceeded` 失败终止。
-- 租户配额：网关在创建任务前统计当日 `runs` 的 token 总量，超过 `tenants.daily_tokens`（数据库 `tenants` 表，`agentctl tenant set` 管理）返回 429 `quota_exceeded`。
-- 成本报表：`agentctl cost -since 24h` 按 tenant/agent 聚合 runs 数、成功率、token 与费用。
+- Budget：`worker.max_cost_usd` / `max_input_tokens` / `max_output_tokens` / `max_steps` 在 Agent Loop 每次模型调用前检查，超限以 `budget_exceeded` 失败终止；检查对象包含工具回报的子运行用量（见上文 `spawn_agent`）。
+- 租户配额：网关在创建任务前统计当日 `runs` 的 token 总量，超过 `tenants.daily_tokens`（数据库 `tenants` 表，`agentctl tenant set` 管理）返回 429 `quota_exceeded`；聚合仅计顶层运行（`parent_run_id=''`），子运行用量已并入父运行。
+- 成本报表：`agentctl cost -since 24h` 按 tenant/agent 聚合顶层 runs 数、成功率、token 与费用（排除子运行，避免与父运行已合并的子用量双计）。
 
 ## 评测
 

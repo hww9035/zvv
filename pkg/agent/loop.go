@@ -20,6 +20,24 @@ type BudgetExceededError struct{ Reason string }
 // Error 返回包含超限原因的预算错误信息。
 func (e *BudgetExceededError) Error() string { return "budget exceeded: " + e.Reason }
 
+// 工具结果 Metadata 中回报子运行用量的约定键：携带这些键的工具（例如 spawn_agent）
+// 所回报的 token 用量与费用会被 Loop 累加到父运行的 Usage/CostUSD，并纳入 Budget 校验。
+const (
+	// MetaUsageKey 是子运行 token 用量（llm.Usage）在 Result.Metadata 中的键。
+	MetaUsageKey = "usage"
+	// MetaCostKey 是子运行费用（float64，美元）在 Result.Metadata 中的键。
+	MetaCostKey = "cost_usd"
+)
+
+// ExecEnv.Extra 中由 Loop 在执行工具前写入的位置键，供工具（例如 spawn_agent）
+// 构造跨重放可复现的幂等标识；直接调用工具（无 Loop）时这些键可能缺失。
+const (
+	// ExtraStepKey 是当前工具调用所属模型步序号（Loop 内已完成的模型调用次数）在 ExecEnv.Extra 中的键。
+	ExtraStepKey = "step"
+	// ExtraToolIndexKey 是本步内工具调用序号（从 0 开始）在 ExecEnv.Extra 中的键。
+	ExtraToolIndexKey = "tool_index"
+)
+
 // LoopConfig 配置一次 Loop.Run 的模型请求、工具与上下文策略。
 type LoopConfig struct {
 	Model             string
@@ -254,8 +272,19 @@ func (l *Loop) Run(ctx context.Context, rc *RunContext, cfg LoopConfig) (*RunRes
 		}
 
 		setState(StateToolCall, "executing tool calls")
+		// 把当前 step 与工具序号写入 ExecEnv.Extra，供 spawn_agent 等工具生成确定性幂等标识。
+		env := toolcall.EnvFrom(ctx)
+		if env != nil {
+			if env.Extra == nil {
+				env.Extra = map[string]any{}
+			}
+			env.Extra[ExtraStepKey] = steps
+		}
 		resultBlocks := make([]llm.ContentBlock, 0, len(toolUses))
-		for _, tu := range toolUses {
+		for i, tu := range toolUses {
+			if env != nil {
+				env.Extra[ExtraToolIndexKey] = i
+			}
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return cancelledResult(), nil
 			}
@@ -279,6 +308,16 @@ func (l *Loop) Run(ctx context.Context, rc *RunContext, cfg LoopConfig) (*RunRes
 				res = &toolcall.Result{Content: fmt.Sprintf("tool %s is not allowed in this agent", call.Name), IsError: true}
 			} else {
 				res = l.executeTool(ctx, call)
+			}
+			// 累加工具回报的子运行用量（如 spawn_agent），使父运行的 Usage/CostUSD
+			// 与下一轮 Budget 校验都包含子 Agent 开销。
+			if res.Metadata != nil {
+				if u, ok := res.Metadata[MetaUsageKey].(llm.Usage); ok {
+					usage = usage.Add(u)
+				}
+				if c, ok := res.Metadata[MetaCostKey].(float64); ok {
+					cost += c
+				}
 			}
 			emit(EventToolCallEnd, ToolCallPayload{
 				CallID:     call.ID,

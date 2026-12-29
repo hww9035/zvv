@@ -311,8 +311,26 @@ flowchart LR
     subgraph RECOVER["失败恢复"]
         H1["worker 崩溃 / 关闭"] --> H2["消息未提交 → 重平衡后重投<br/>租约过期可被其他 worker 抢占<br/>从最近 checkpoint 续跑"]
         I1["基础设施错误"] --> I2["按 attempt 头延迟重投<br/>attempt×2s，≥8 进 agent.tasks.dlq"]
-        J1["人工回放"] --> J2["agentctl replay -run id<br/>默认用 checkpoint，-fresh 清 checkpoint+旧事件"]
+        J1["人工回放"] --> J2["agentctl replay -run id<br/>默认用 checkpoint，-fresh 清 checkpoint+旧事件<br/>并级联清理子运行"]
     end
+```
+
+### 2.7 子运行（`spawn_agent`）生命周期
+
+```mermaid
+flowchart TD
+    A["spawn_agent 被调用"] --> B["生成确定性 sub_run_id<br/>&lt;parent&gt;-sub-&lt;step&gt;-&lt;idx&gt;-&lt;hash8(agent+prompt)&gt;"]
+    B --> C{"Deps.SubRuns 已注入?"}
+    C -->|"否"| G["直接运行子 Agent<br/>（不落库）"]
+    C -->|"是"| D["GetSubRun(sub_run_id)"]
+    D -->|"completed"| E["直接复用缓存报告与 usage<br/>不再调用 LLM"]
+    D -->|"未完成且有 checkpoint"| F["Resume = checkpoint<br/>断点续跑"]
+    D -->|"不存在"| G2["创建 runs 子行<br/>(running, parent_run_id)"]
+    F --> H["sub.Run（每个安全边界<br/>Checkpoint → run_checkpoints）"]
+    G2 --> H
+    G --> I["返回 tool_result<br/>(MetaUsageKey/MetaCostKey)"]
+    H --> J["FinishSubRun<br/>(completed/failed/cancelled + usage/cost/steps)"]
+    J --> I
 ```
 
 ## 3. 相关文档

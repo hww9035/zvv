@@ -4,7 +4,7 @@
 
 - 配置只定义在 `pkg/config`（结构体 + `Default()` + 必要时 env 覆盖）；支持 `${VAR}` 占位；禁止硬编码地址/密钥。
 - **LLM 调用一律经 `pkg/llm.Gateway`**（路由/重试/fallback/计量/OTel 统一在此）；新 provider 放 `pkg/llm/`，复用 `readSSE`/`APIError`，流式必须发送 `StreamMessageEnd{Response, Usage}`。
-- **工具一律经 `pkg/toolcall.Registry` 注册**：`InputSchema` 为 JSON Schema 字符串；Handler 用 `toolcall.EnvFrom(ctx)`；面向模型的失败返回 `Result{IsError:true}`；注册函数幂等。
+- **工具一律经 `pkg/toolcall.Registry` 注册**：`InputSchema` 为 JSON Schema 字符串；Handler 用 `toolcall.EnvFrom(ctx)`；面向模型的失败返回 `Result{IsError:true}`；注册函数幂等。工具如回报子运行用量，在 `Result.Metadata` 使用 `agent.MetaUsageKey`（`llm.Usage`）/`agent.MetaCostKey`（float64），Loop 会累加进父 run 的 Usage/CostUSD 并纳入 Budget 校验。
 - 事件类型用 `pkg/agent.EventType` 常量；空字段（SessionID/RunID/TenantID）由 runtime 填充。
 - Redis 统一经 `pkg/platform/notify` 封装；日志用 `slog`；错误包装用 `fmt.Errorf("...: %w", err)`。
 - 测试与实现同包；集成测试缺依赖时 `t.Skipf`；不得依赖真实 LLM API key（用 httptest / 脚本化 Gateway）。
@@ -35,6 +35,7 @@ evals/         评测 JSONL 数据集
 - 禁止把高危工具标为 `RiskSafe` 绕过审批；非 safe 工具必须经 `Approver`（未配置默认拒绝）。
 - 禁止绕过 `LoopConfig.AllowedTools` 与子 Agent 深度限制（`maxSubAgentDepth=2`）；只读 Agent 不得开放写工具。
 - 禁止绕过租约（`task_leases`）、幂等检查或手写 `session_events.seq`（必须经 `AppendEvents`）。
+- 子运行 ID 必须由 `deterministicSubRunID` 确定性生成（`<parent>-sub-<step>-<tool_index>-<hash8>`），子运行持久化必须经 `agent.SubRunStore`；子运行不参与配额/成本聚合（`parent_run_id != ''` 的行需在聚合中排除，避免与父 run 已合并的子用量双计）。
 - 禁止在未明确要求时删除/覆盖用户数据或执行 `rm -rf`。
 
 ## 4. 常用工作流与验证方式

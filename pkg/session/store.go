@@ -20,21 +20,22 @@ type Session struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// Run 表示会话中的一次 Agent 运行及其最终结果统计。
+// Run 表示会话中的一次 Agent 运行及其最终结果统计；ParentRunID 非空时表示由该父运行派发的子运行。
 type Run struct {
-	ID        string          `json:"id"`
-	SessionID string          `json:"session_id"`
-	TenantID  string          `json:"tenant_id"`
-	Agent     string          `json:"agent"`
-	Status    agent.RunStatus `json:"status"`
-	Prompt    string          `json:"prompt"`
-	Output    string          `json:"output,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	Usage     llm.Usage       `json:"usage"`
-	CostUSD   float64         `json:"cost_usd"`
-	Steps     int             `json:"steps"`
-	CreatedAt time.Time       `json:"created_at"`
-	UpdatedAt time.Time       `json:"updated_at"`
+	ID          string          `json:"id"`
+	SessionID   string          `json:"session_id"`
+	TenantID    string          `json:"tenant_id"`
+	Agent       string          `json:"agent"`
+	ParentRunID string          `json:"parent_run_id,omitempty"`
+	Status      agent.RunStatus `json:"status"`
+	Prompt      string          `json:"prompt"`
+	Output      string          `json:"output,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	Usage       llm.Usage       `json:"usage"`
+	CostUSD     float64         `json:"cost_usd"`
+	Steps       int             `json:"steps"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
 // ToolAudit 记录一次工具调用的审计信息（输入、输出、错误、风险与耗时）。
@@ -90,7 +91,7 @@ type Store interface {
 	// DeleteEventsByRun 删除某运行的全部事件。
 	DeleteEventsByRun(ctx context.Context, runID string) error
 
-	// TenantUsageSince 汇总租户自 since 之后创建的运行所消耗的 token 用量。
+	// TenantUsageSince 汇总租户自 since 之后创建的顶层运行所消耗的 token 用量（不含子运行，子用量已并入父运行）。
 	TenantUsageSince(ctx context.Context, tenantID string, since time.Time) (llm.Usage, error)
 
 	// AppendToolAudit 追加一条工具审计记录，为空 ID/时间自动补全。

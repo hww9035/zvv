@@ -58,7 +58,7 @@ cmd/agent-worker（副本 × 并发消费者）
 | `cmd/agent-worker/main.go` | Agent Runtime worker | 健康检查 `:8087/healthz`；启动 `concurrency` 个 Kafka 消费者；启动 Redis 取消信号监听；启动时清理超过 1h 的遗留沙箱容器；组装 LLM 网关、Tool 注册中心（含 memory/retrieval 工具）、Docker 沙箱、记忆存储；启动时从数据库 `mcp_servers` 表加载 `enabled=true` 的 MCP Server 并注册其工具，随后每 30s 轮询该表热更新（新增/修改/删除/禁用自动断开旧连接、注销旧工具并连接新配置，无需重启；单个失败仅记录并在下次轮询重试） |
 | `cmd/retrieval/main.go` | 检索/推荐服务（默认 `:8088`） | `POST /api/v1/index`、`DELETE /api/v1/sources/:source`、`POST /api/v1/search`、`POST /api/v1/feedback`、`POST /api/v1/recommend`、`GET /healthz` |
 | `cmd/evaluator/main.go` | 评测器 | `-mode agent`：JSONL 用例评测（contains/regex/tool_used/llm_judge），`-baseline` 做回归对比（有 regression 时非 0 退出）；`-mode retrieval`：Recall@k / NDCG@k / MRR |
-| `cmd/agentctl/main.go` | 运维 CLI | `replay -run <id> [-fresh] [-model <m>]`（从 checkpoint 续跑或丢弃 checkpoint+旧事件重跑）；`cost [-since 24h]`（按 tenant/agent 聚合 runs、token、费用）；`tenant list/set/delete` 与 `mcp list/set/delete`（管理数据库中的租户与 MCP 配置） |
+| `cmd/agentctl/main.go` | 运维 CLI | `replay -run <id> [-fresh] [-model <m>]`（从 checkpoint 续跑或丢弃 checkpoint+旧事件重跑；`-fresh` 同时级联清理子运行的行/checkpoint/事件）；`cost [-since 24h]`（按 tenant/agent 聚合顶层 runs（排除子运行）、token、费用）；`tenant list/set/delete` 与 `mcp list/set/delete`（管理数据库中的租户与 MCP 配置） |
 
 > 注意：当前网关和 worker 都以 blank import 方式注册 Agent（`_ "zvv/agents/coding"`、`_ "zvv/agents/explorer"`），新增 Agent 时需同步加入。
 >
@@ -70,7 +70,7 @@ cmd/agent-worker（副本 × 并发消费者）
 | --- | --- |
 | `agents/coding/` | **Coding Agent**（注册名 `coding`）。每次 Run 创建会话级沙箱（`CreateSpec{SessionID}`，工作区按 session 持久化到 `WorkRoot/sessions/<sid>`），通过 `toolcall.WithEnv` 把沙箱句柄注入上下文，调用 `pkg/agent.Loop` 跑「读码→改码→验证→交付」闭环。 |
 | `agents/coding/tools.go` | 内置 8 个工具：`list_files`、`read_file`、`write_file`、`edit_file`（精确字符串替换，要求唯一或 `replace_all`）、`search_files`（正则搜索）、`run_command`、`run_tests`（默认 `go test ./...`）、`git`。所有路径限制在 `/workspace` 内，返回统一 `exit_code/stdout/stderr` 格式并做截断。 |
-| `agents/coding/subagent.go` | `spawn_agent` 工具（仅当 `Deps.Agents` 可解析子 Agent 时注册）：隔离上下文运行子 Agent，返回最终报告与 usage 元数据；最大嵌套深度 2（`env.Extra["depth"]` 控制），子 run 事件使用独立 `run_id = <parent>-sub-xxxx`。 |
+| `agents/coding/subagent.go` | `spawn_agent` 工具（仅当 `Deps.Agents` 可解析子 Agent 时注册）：隔离上下文运行子 Agent，返回最终报告与 usage/cost 元数据（`agent.MetaUsageKey`/`agent.MetaCostKey`，由父 Loop 累加进父 run 计量与预算校验）。子运行 ID 确定性生成 `<parent>-sub-<step>-<tool_index>-<hash8(agent+prompt)>`（step/tool_index 由 Loop 写入 `ExecEnv.Extra`）；注入 `Deps.SubRuns` 时具备持久化生命周期：命中已完成子运行直接复用结果、命中子运行检查点则 `Resume` 断点续跑、运行结束写回终态与 usage/cost/steps；未注入时退化为单次进程内执行。最大嵌套深度 2（`env.Extra["depth"]` 控制），子 run 事件使用独立子 run id（`<parent>-sub-xxxx`）。 |
 | `agents/coding/prompt.go` + `skills/coding/SKILL.md` | 系统提示词：基础角色/工作流 + 按可用工具动态追加（sub-agent / memory / retrieval 提示）+ 内嵌 Skill 内容（`//go:embed skills`，`pkg/skill.LoadFS` 解析 frontmatter）。 |
 | `agents/coding/agent.go` | `New`：注册工具 + 条件注册 `spawn_agent` + 构建 Prompt。`Run`：创建/销毁沙箱、设置 `LoopConfig`（`AllowedTools`、`MaxContextTokens=120000`、`LLMSummarizer`、`EnablePromptCache`）、写入 `env.Extra{parent_emit, depth, model}`。 |
 | `agents/explorer/agent.go` | **Explorer 子 Agent**（只读代码库探索）。复用 coding 工具注册，但仅暴露并强制允许 `list_files/read_file/search_files/git`（`LoopConfig.AllowedTools` 拦截未授权工具调用）；默认 `MaxSteps=12`。 |
@@ -79,11 +79,12 @@ cmd/agent-worker（副本 × 并发消费者）
 ### 3.3 `pkg/` — 平台层
 
 #### `pkg/agent/` — Agent 契约与通用 Loop
-- `agent.go`：`Agent` 接口（`Name/Description/Run`）、`RunContext`（`Input/Emit/Checkpoint`）、`RunInput`（Tenant/Session/Run/Agent/Prompt/Model/History/Resume/Budget/Metadata/MaxContextTokens）、`Checkpoint`、`Budget`、`RunResult`、`Deps{LLM,Tools,Sandbox,Memory,Retrieval,Agents}`、工厂注册表（`Register/Build/Registered/NewResolver`）。
+- `agent.go`：`Agent` 接口（`Name/Description/Run`）、`RunContext`（`Input/Emit/Checkpoint`）、`RunInput`（Tenant/Session/Run/Agent/Prompt/Model/History/Resume/Budget/Metadata/MaxContextTokens）、`Checkpoint`、`Budget`、`RunResult`、`Deps{LLM,Tools,Sandbox,Memory,Retrieval,Agents,SubRuns}`、工厂注册表（`Register/Build/Registered/NewResolver`）。
+- `subrun.go`：子运行生命周期持久化的窄接口 `SubRunStore`（`GetSubRun/CreateSubRun/FinishSubRun/SaveCheckpoint/LoadCheckpoint`）、`SubRunRecord` 与 `ErrSubRunNotFound`；由 runtime 用 `session.Store` 适配注入，保持 `pkg/agent` 叶子契约不依赖 `pkg/session`。
 - `state.go`：Run 状态机（`queued → planning → calling_model ↔ tool_call / verifying → completed|failed|cancelled`）与合法转移表。
 - `event.go`：事件类型（`run.queued/started/completed/failed/cancelled`、`state.changed`、`text.delta`、`thinking.delta`、`tool.call.started/finished`、`llm.usage`、`approval.*`、`run.checkpoint`）与 payload 结构。
 - `task.go`：Kafka 任务载荷 `Task` 与取消信号 `CancelSignal`。
-- `loop.go`：**核心 Agent Loop**。流程：检查预算 → `calling_model` → `ChatStream`（转发 text/thinking delta，累计 usage/cost）→ 若含 `tool_use` 则进入 `tool_call` 顺序执行（校验 `AllowedTools`、发工具事件、回填 `tool_result`）→ 追加消息 → checkpoint → 循环；无工具调用则输出文本并 `completed`。支持 `Resume`（从 checkpoint 续跑）、取消（返回 `RunStatusCancelled`）、`BudgetExceededError`。**Checkpoint 只在安全边界保存**（初始用户消息后、工具结果追加后、完成时），避免拆散 tool_use/tool_result 配对。
+- `loop.go`：**核心 Agent Loop**。流程：检查预算 → `calling_model` → `ChatStream`（转发 text/thinking delta，累计 usage/cost）→ 若含 `tool_use` 则进入 `tool_call` 顺序执行（校验 `AllowedTools`、发工具事件、回填 `tool_result`）→ 追加消息 → checkpoint → 循环；无工具调用则输出文本并 `completed`。执行工具前把当前 step 与工具序号写入 `ExecEnv.Extra`（`agent.ExtraStepKey`/`agent.ExtraToolIndexKey`），供 `spawn_agent` 生成确定性幂等标识。工具结果 `Metadata` 携带约定键 `agent.MetaUsageKey`（`llm.Usage`）与 `agent.MetaCostKey`（float64）时（如 `spawn_agent`），其用量/费用累加到父 run 的 `Usage/CostUSD`，因此子 Agent 开销计入父 run 的预算校验与终态计量（`Steps` 仍只统计父 run 自身模型调用）。支持 `Resume`（从 checkpoint 续跑）、取消（返回 `RunStatusCancelled`）、`BudgetExceededError`。**Checkpoint 只在安全边界保存**（初始用户消息后、工具结果追加后、完成时），避免拆散 tool_use/tool_result 配对。
 - `context.go`：`CompactMessages`（超预算时先截断旧的 tool 结果/长文本，再从纯用户文本消息边界丢弃旧前缀；`Summarizer` 可对丢弃部分生成摘要）；`NewLLMSummarizer` 用 LLM 生成摘要；`EstimateTokens` 粗估。
 
 #### `pkg/runtime/` — worker 侧编排
@@ -95,6 +96,7 @@ cmd/agent-worker（副本 × 并发消费者）
   - 失败重试：租约/DB 等基础设施错误返回给消费者 → 携带 `attempt` 头重投（延迟 `attempt*2s`），超过 `MaxTaskAttempts(8)` 进入 DLQ。
   - 指标：`agent_runs`、`agent_run_duration_ms`；span `agent.run`。
 - `audit.go`：`toolcall.AuditSink` 适配器，把工具审计写入 `tool_audit` 表。
+- `subrun_store.go`：`agent.SubRunStore` 适配器（基于 `session.Store`）：子运行映射为 `runs` 表中 `parent_run_id` 非空的行，断点复用 `run_checkpoints`（`run_id = 子运行 ID`）；`runtime.New` 在 `deps.Store != nil` 时注入 `agent.Deps.SubRuns`。`loadSessionHistory` 汇总会话历史时跳过子运行（`ParentRunID != ""`）。
 
 #### `pkg/llm/` — 统一 LLM 网关
 - `types.go`：归一化 `Message/ContentBlock`（`text/thinking/tool_use/tool_result`）、`ToolSpec`、`Request`、`Response`、`Usage`、`StreamEvent`、`Role`、stop reason 常量。`Usage.InputTokens` 包含 cache read/write 的总输入 token；`CacheReadTokens` 单独用于成本计算。
@@ -118,8 +120,8 @@ cmd/agent-worker（副本 × 并发消费者）
 - `docker.go`：`DockerSandbox`（Docker CLI 驱动）。容器参数：`--memory/--cpus/--pids-limit`、`--security-opt no-new-privileges`、`--cap-drop ALL`、`--user 65534:65534`、`network none`（可配）、挂载工作区；默认镜像 `zvv-sandbox-go:1.27`（`deploy/sandbox/Dockerfile` 基于 `golang:1.27-alpine` + git）。工作区：有 `SessionID` → `<WorkRoot>/sessions/<sid>`（Destroy 后保留，支持多轮续作）；否则 `<WorkRoot>/instances/<id>`（Destroy 时清理）。`WriteFile/ReadFile` 通过 `docker exec` stdin/stdout 实现并校验绝对路径且禁止 `..`；`CleanupStale(ctx, maxAge)` 清理遗留 `zvv.sandbox=true` 容器。限制：容器内磁盘配额未强制、超时依赖命令 ctx（内部进程可能残留）。
 
 #### `pkg/session/` — 会话/事件/租约持久化
-- `store.go`：`Store` 接口与模型：`Session`、`Run`、`ToolAudit`。
-- `postgres.go`：`PostgresStore`（pgxpool）。方法覆盖：会话 CRUD、Run CRUD、`AppendEvents`（事务内 `pg_advisory_xact_lock(hashtext(session_id))` 分配单调 seq 并返回填充后的事件）、`ListEvents(afterSeq, limit)`、`NextSeq`、checkpoint 保存/加载/删除、`DeleteEventsByRun`、`TenantUsageSince`（当日 token 配额聚合）、工具审计、`AcquireLease/RenewLease/ReleaseLease`（`task_leases`，过期或同 owner 可抢占）。`NewPostgresStore` 会自动 Ping 并执行迁移。
+- `store.go`：`Store` 接口与模型：`Session`、`Run`（`ParentRunID` 非空表示子运行）、`ToolAudit`。
+- `postgres.go`：`PostgresStore`（pgxpool）。方法覆盖：会话 CRUD、Run CRUD、`AppendEvents`（事务内 `pg_advisory_xact_lock(hashtext(session_id))` 分配单调 seq 并返回填充后的事件）、`ListEvents(afterSeq, limit)`、`NextSeq`、checkpoint 保存/加载/删除、`DeleteEventsByRun`、`TenantUsageSince`（当日 token 配额聚合，仅统计顶层运行，排除 `parent_run_id != ''` 的子运行以免双计）、工具审计、`AcquireLease/RenewLease/ReleaseLease`（`task_leases`，过期或同 owner 可抢占）。`NewPostgresStore` 会自动 Ping 并执行迁移。
 - `migrate.go`：读取 `migrations` 包的嵌入式 SQL，按文件名排序执行，记录 `schema_migrations`。
 
 #### `pkg/memory/` — 记忆
@@ -177,7 +179,7 @@ cmd/agent-worker（副本 × 并发消费者）
 
 | 路径 | 说明 |
 | --- | --- |
-| `migrations/` | 嵌入式 SQL 迁移（`embed.go`）：`0001_init.sql`（sessions/runs/session_events/run_checkpoints/tool_audit/task_leases）、`0002_memory.sql`（vector 扩展 + memories）、`0003_retrieval.sql`（docs/chunks/queries/feedback）、`0004_tenant_mcp_config.sql`（tenants/mcp_servers 配置表，并幂等插入默认 dev/dev-key 租户）。每次启动 `session.NewPostgresStore` 自动应用未执行迁移 |
+| `migrations/` | 嵌入式 SQL 迁移（`embed.go`）：`0001_init.sql`（sessions/runs/session_events/run_checkpoints/tool_audit/task_leases）、`0002_memory.sql`（vector 扩展 + memories）、`0003_retrieval.sql`（docs/chunks/queries/feedback）、`0004_tenant_mcp_config.sql`（tenants/mcp_servers 配置表，并幂等插入默认 dev/dev-key 租户）、`0005_sub_run_lifecycle.sql`（runs.parent_run_id 列 + 索引，标记子运行）。每次启动 `session.NewPostgresStore` 自动应用未执行迁移 |
 | `deploy/Dockerfile` | 多阶段构建 gateway / agent-worker / retrieval / agentctl 到同一镜像（`zvv:latest`） |
 | `deploy/sandbox/Dockerfile` | 沙箱镜像 `zvv-sandbox-go:1.27`（golang:1.27-alpine + git + ca-certificates） |
 | `deploy/k8s/` | namespace、configmap（内嵌 config.yaml，使用 `${ENV}` 占位）、secret.example、gateway/worker/retrieval Deployment+Service、HPA、PDB、NetworkPolicy、kustomization。worker 通过 hostPath 挂载 `/var/run/docker.sock` 与 `/var/lib/zvv/sandbox` 使用本地 Docker 沙箱 |
@@ -223,7 +225,15 @@ cmd/agent-worker（副本 × 并发消费者）
 7. **流式（`ChatStream`）**：只对“建立流”阶段失败做候选切换，不做路由内重试；一旦返回事件 channel，后续错误以 `StreamError` 事件透传，**不再重试或 fallback**。
 8. **结果与计费**：成功后响应 `Response.Model` 改写为实际命中路由的模型别名（发生 fallback 时是备用模型别名，可通过 `llm.usage` 事件观察到），`Response.CostUSD` 按命中路由单价计算（输入 token 中缓存命中部分按 `CacheReadCostPerMTok` 计），并写入 `llm.chat`/`llm.chat_stream` span 与 `llm.tokens`/`llm.cost_usd`/`llm.request.duration_ms` 指标。
 
-## 5. 构建、测试与运行命令
+#### 4.5 子运行（`spawn_agent`）生命周期与断点续跑
+
+1. `spawn_agent` 被调用时，用 `parent_run_id` + Loop 注入的 `step`/`tool_index` + `hash8(agent+prompt)` 生成确定性子运行 ID；同一委派重放（同一位置、同一任务）会命中同一条子运行记录。
+2. 注入 `Deps.SubRuns`（worker 场景，由 runtime 适配 `session.Store`）时：先查子运行记录——`completed` 直接复用缓存的报告与 usage（不重复调 LLM）；非完成但有 checkpoint 则把 checkpoint 作为 `Resume` 传入子 run 续跑；无记录则创建 `runs(status=running, parent_run_id=<父>)` 行并从头执行。子 run 每个安全边界经 `subRC.Checkpoint` 保存到 `run_checkpoints`。
+3. 子 run 结束写回 `runs` 子行（completed/failed/cancelled + output/usage/cost/steps），并把 usage/cost 经工具 `Result.Metadata` 回报父 Loop，累加进父 run 计量与预算校验。
+4. 子运行不占独立租约与 Kafka 消息：它同步运行在父 run 的 goroutine 中，由父 run 的 `task_leases` 保证单写者，取消/超时经父 `ctx` 与 5 分钟工具超时传播。
+5. 聚合与历史排除子运行：`TenantUsageSince`、`agentctl cost` 只统计 `parent_run_id=''` 的顶层运行（子用量已并入父 run）；`loadSessionHistory` 跳过子运行；`agentctl replay -fresh` 级联清理以 `<parent>-sub-` 为前缀的子运行行/checkpoint/事件，避免重跑命中旧结果。
+
+# 5. 构建、测试与运行命令
 
 本地依赖：Postgres（含 pgvector 扩展，默认 `postgres://postgres:123456@localhost:5432/postgres?sslmode=disable`）、Redis（`localhost:6379`）、Kafka（`localhost:9092`，KRaft）、Docker（沙箱）。
 
@@ -325,7 +335,7 @@ kubectl apply -k deploy/k8s
 - MCP 目前只做 **Client 方向**（worker 按数据库 `mcp_servers` 表中的启用记录接入外部 MCP Server 并把工具并入注册中心；配置每 30s 热更新，无需重启 worker），本项目自身尚未以 MCP Server 形式对外暴露工具。MCP 工具默认 `RiskConfirm`（仅 `annotations.ReadOnlyHint=true` 时 Safe），需要配置 `worker.auto_approve: true` 或自定义 Approver 才能自动执行。
 - 会话工作区持久化依赖节点本地磁盘（跨节点不可见）；同一 session 的续跑最好粘性调度或改用对象存储/共享卷。
 - `ensureTopics` 以任务 topic 12 分区创建；worker 总消费者数（副本 × `worker.concurrency`）超过分区数时多余消费者空闲。
-- 子 Agent 的 usage/cost 目前只作为工具 `Result.Metadata` 返回，未并入父 run 的预算/计量。
+- 子运行仍同步执行在父 run 内（受父 `RunTimeout` 与 `spawn_agent` 5 分钟工具超时约束），不支持并行子 Agent 或超出父 run 存活时间的子任务；子运行行会出现在会话 runs 列表与 `GET /api/v1/runs/:id`（带 `parent_run_id`），但配额与成本聚合排除子运行。子 run 的事件仍以子 run id 落库，父 run 的 SSE 流不推送子事件（可经会话事件接口查询）。
 - 事件会同时写 Postgres、Redis Pub/Sub 与 Kafka `agent.events`（best-effort），高频 `text.delta` 也会落库，量大时可考虑批量化或仅持久化里程碑事件。
 - 工具注册中心不允许同名重复注册；Coding Agent 通过「已存在则跳过」实现幂等注册，避免多 task 并发 build 时冲突。
 
