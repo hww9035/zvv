@@ -27,7 +27,7 @@ flowchart TD
     G --> H["queue.NewKafkaBus"]
     H --> I["bus.EnsureTopics<br/>task=12 分区 / event=6 / dlq=3，幂等创建"]
     I -->|"失败"| X1
-    I --> J["gateway.New<br/>限流器、gin 路由<br/>ReloadTenants 从 tenants 表加载并每 30s 刷新"]
+    I --> J["gateway.New（限流器、gin 路由）<br/>ReloadTenants 从 tenants 表加载（失败退出）<br/>StartTenantRefresher 每 30s 刷新"]
     J --> K["http.Server 监听 cfg.Gateway.Addr 默认 :8081<br/>ReadHeaderTimeout=10s"]
     K --> L{"等待退出"}
     L -->|"ctx.Done / SIGINT / SIGTERM"| M["httpSrv.Shutdown<br/>10s 超时"]
@@ -40,7 +40,7 @@ flowchart TD
 - 包级 blank import `_ "zvv/agents/coding"`、`_ "zvv/agents/explorer"`，通过各 Agent 的 `init()` 完成 `agent.Register`，供 `/api/v1/agents` 列出。
 - 路由与中间件在 `gateway.New` 内构建（`pkg/gateway/server.go`）：
   - 全局：`gin.Recovery` → `otelgin` → 生成/透传 `X-Request-ID`；
-  - `/api/v1` 分组：`authMiddleware`（`Authorization: Bearer` 或 `X-API-Key` → 配置中的租户）→ `rateLimitMiddleware`（全局 RPS 令牌桶 + 租户 RPM 固定窗口，Redis 异常时 fail-open）；
+  - `/api/v1` 分组：`authMiddleware`（`Authorization: Bearer` 或 `X-API-Key` → 数据库 `tenants` 表加载到内存的租户映射，每 30s 刷新）→ `rateLimitMiddleware`（全局 RPS 令牌桶 + 租户 RPM 固定窗口，Redis 异常时 fail-open）；
   - 路由：`GET /agents`、`POST/GET /sessions`、`GET /sessions/:id`、`GET /sessions/:id/events`、`POST /sessions/:id/messages`、`GET /runs/:id`、`GET /runs/:id/stream`、`POST /runs/:id/cancel`；另有免鉴权 `/healthz`。
 
 ### 1.2 agent-worker（`cmd/agent-worker/main.go`）
@@ -60,9 +60,8 @@ flowchart TD
     K --> L{"配置了 retrieval.service_url?"}
     L -->|"是"| M["retrieval.NewHTTPClient<br/>+ RegisterRetrievalTools<br/>search/recommend/feedback_knowledge"]
     L -->|"否"| N
-    M --> N{"mcp_servers 表有启用的服务?"}
-    N -->|"是"| O["从 mcp_servers 表读 enabled 记录<br/>ConnectMCPServers<br/>30s 超时；stdio / streamable_http / sse<br/>单个失败仅记日志，不阻断启动"]
-    N -->|"否"| P
+    M --> N["从 mcp_servers 表读 enabled 记录"]
+    N --> O["MCPReloader.Apply（30s 超时）<br/>连接并注册工具：stdio / streamable_http / sse<br/>单个失败仅记日志，不阻断启动<br/>后台 StartRefresher 每 30s 轮询热更新"]
     O --> P["sandbox.NewDockerSandbox"]
     P --> Q["sbx.Health 检查<br/>CleanupStale 清理超过 1h 的遗留容器<br/>失败仅 Warn"]
     Q --> R["生成 workerID = hostname + uuid8"]
@@ -87,7 +86,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     A["config.Load + obs.Init"] --> B["NewPostgresStore 自动迁移"]
-    B --> C["选择 Store 模式 + Hash/OpenAI Embedder"]
+    B --> C["memory.NewEmbedder（hash / openai）<br/>+ retrieval.NewStore（top_k / rerank_weight）"]
     C --> D["gin 路由<br/>:8088 /healthz 与 /api/v1/{index,sources/:source,search,feedback,recommend}"]
     D --> E["ListenAndServe<br/>SIGINT/SIGTERM 优雅关闭"]
 ```
@@ -138,9 +137,9 @@ sequenceDiagram
     W->>DB: AcquireLease(runID, workerID, TTL) 失败则返回错误走重试
     W->>R: IsCancelled 预检查（已取消直接 run.cancelled）
     W->>AG: agent.Build(agentName, deps) → coding.New 注册工具
-    W->>DB: LoadCheckpoint(runID)<br/>存在且终态→直接 completed；存在→续跑；否则加载会话历史（最近 60 条）
+    W->>W: 建立 runCtx(RunTimeout) + 注册取消回调 + go heartbeat 定期 RenewLease
     W->>DB: UpdateRun(running) + AppendEvents(run.started)
-    W->>W: go heartbeat 定期 RenewLease
+    W->>DB: LoadCheckpoint(runID)<br/>存在且终态→直接 completed；存在→续跑；否则加载会话历史（其他顶层 run 的 checkpoint，最近 60 条）
 
     AG->>SBX: Create{SessionID} 会话级工作区
     AG->>LLM: ChatStream(messages, tools, system)
@@ -148,7 +147,8 @@ sequenceDiagram
     AG->>DB: 每条事件 AppendEvents + Redis Pub/Sub + Kafka agent.events
     alt 模型返回 tool_use
         AG->>AG: 校验 AllowedTools
-        AG->>SBX: 执行工具（list/read/write/edit/search/run_command/run_tests/git）
+        AG->>SBX: 执行工具（list_files/read_file/write_file/edit_file/search_files/run_command/run_tests/git 等）
+        AG->>AG: 累加工具结果 Metadata 中的 usage/cost（子运行计量）
         AG->>DB: tool.call.started / tool.call.finished 事件
         AG->>DB: SaveCheckpoint 安全边界
         AG->>LLM: 带 tool_result 再次 ChatStream（循环）
@@ -177,13 +177,15 @@ flowchart TD
     C --> D["getOwnedSession<br/>不存在或租户不符 → 404"]
     D --> E["绑定 JSON 校验 input 必填"]
     E -->|"失败"| U3["400"]
-    E --> F{"daily_tokens 配额?"}
+    E --> F{"daily_tokens 配额?<br/>统计异常时降级放行"}
     F -->|"超限"| U4["429 quota_exceeded"]
     F --> G["CreateRun status=queued"]
     G --> H["若 session 无 title 则 TouchSession 截取输入前 60 字"]
     H --> I["AppendEvents run.queued<br/>事务 + advisory lock 分配 seq"]
     I --> J["Redis PublishEvent"]
     J --> K["构造 agent.Task 并 Publish 到 Kafka agent.tasks<br/>key=sessionID headers run_id/tenant_id"]
+    K -->|"队列未配置"| L2["failQueuedRun：UpdateRun failed + run.failed 事件"]
+    L2 --> U6["503 queue_unavailable"]
     K -->|"发布失败"| L["failQueuedRun：UpdateRun failed + run.failed 事件"]
     L --> U5["503 enqueue_failed"]
     K -->|"成功"| M["202 Accepted {run_id, session_id, status=queued}"]
@@ -217,7 +219,7 @@ flowchart TD
     J -->|"存在且 State.Terminal"| DONE0["finishCompleted 用 checkpoint 结果"]
     DONE0 --> NEXT
     J -->|"存在"| K["Resume 续跑，不重建历史"]
-    J -->|"不存在"| L["loadSessionHistory<br/>历史 run 的 checkpoint.Messages 截最近 60 条<br/>对齐到纯用户文本消息"]
+    J -->|"不存在"| L["loadSessionHistory<br/>其他顶层 run（跳过子运行）的 checkpoint.Messages<br/>截最近 60 条并对齐到纯用户文本消息"]
     K --> M["agentImpl.Run"]
     L --> M
     M --> N{"结果分类"}
@@ -252,7 +254,7 @@ flowchart TD
     G -->|"否"| H{"预算检查<br/>MaxSteps/InputTokens/OutputTokens/MaxCostUSD"}
     H -->|"超限"| BE["返回 BudgetExceededError"]
     H --> I["setState calling_model"]
-    I --> J{"超过 MaxContextTokens?<br/>默认 120000"}
+    I --> J{"超过 MaxContextTokens?<br/>coding 120000 / explorer 80000"}
     J -->|"是"| K["CompactMessages：截断旧 tool 结果/长文本<br/>丢弃旧前缀，可由 LLMSummarizer 生成摘要"]
     J -->|"否"| L
     K --> L["LLM.ChatStream"]
@@ -278,6 +280,7 @@ flowchart TD
 
 - `coding.Agent.Run` 在进入 Loop 前：创建会话沙箱（`SessionID` 持久化到 `WorkRoot/sessions/<sid>`）、`toolcall.WithEnv` 注入 `ExecEnv`、按 `optionalToolNames` 存在性拼装工具与 Prompt、`depth >= maxSubAgentDepth(2)` 时移除 `spawn_agent`、默认 `MaxSteps=40`、`EnablePromptCache=true`。
 - Checkpoint 只在安全边界保存：初始用户消息后、工具结果追加后、完成时，避免拆散 `tool_use`/`tool_result` 配对。
+- 工具结果 `Metadata` 携带的 `agent.MetaUsageKey`（usage）/ `agent.MetaCostKey`（cost_usd）会在工具执行后累加到父 run 的 Usage/CostUSD，并参与后续 Budget 校验（`spawn_agent` 据此把子运行用量计入父运行）。
 
 ### 2.5 SSE 事件流（`GET /api/v1/runs/:id/stream`）
 
@@ -319,22 +322,25 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["spawn_agent 被调用"] --> B["生成确定性 sub_run_id<br/>&lt;parent&gt;-sub-&lt;step&gt;-&lt;idx&gt;-&lt;hash8(agent+prompt)&gt;"]
+    A["spawn_agent 被调用<br/>默认子 Agent=explorer，max_steps 默认 12（上限 20），超时 5m"] --> D0{"depth >= maxSubAgentDepth(2)?"}
+    D0 -->|"是"| REJ["返回 IsError: maximum sub-agent depth reached"]
+    D0 -->|"否"| B["生成确定性 sub_run_id<br/>&lt;parent&gt;-sub-&lt;step&gt;-&lt;toolIndex&gt;-&lt;hash8(agent+prompt)&gt;"]
     B --> C{"Deps.SubRuns 已注入?"}
-    C -->|"否"| G["直接运行子 Agent<br/>（不落库）"]
+    C -->|"否"| G["直接运行子 Agent<br/>（不落库、不可续跑）"]
     C -->|"是"| D["GetSubRun(sub_run_id)"]
-    D -->|"completed"| E["直接复用缓存报告与 usage<br/>不再调用 LLM"]
+    D -->|"completed"| E["直接复用缓存报告与 usage/cost<br/>不再调用 LLM"]
     D -->|"未完成且有 checkpoint"| F["Resume = checkpoint<br/>断点续跑"]
+    D -->|"未完成但无 checkpoint"| H
     D -->|"不存在"| G2["创建 runs 子行<br/>(running, parent_run_id)"]
-    F --> H["sub.Run（每个安全边界<br/>Checkpoint → run_checkpoints）"]
-    G2 --> H
-    G --> I["返回 tool_result<br/>(MetaUsageKey/MetaCostKey)"]
+    G2 --> H["sub.Run（depth+1 写入 metadata，<br/>事件经 parent_emit 转发并改写 RunID=sub_run_id；<br/>每个安全边界 Checkpoint → run_checkpoints）"]
+    F --> H
+    G --> I["返回 tool_result<br/>(MetaUsageKey/MetaCostKey 由父 Loop 累加)"]
     H --> J["FinishSubRun<br/>(completed/failed/cancelled + usage/cost/steps)"]
     J --> I
 ```
 
-## 3. 相关文档
+补充说明：
 
-- `docs/architecture.md`：架构总览、组件职责、配置与扩展指南
-- `docs/observability.md`：Tracing / Metrics / 成本计量
-- `docs/sla.md`、`docs/runbook.md`：SLA 与故障预案
+- 子运行继承父运行的 `SessionID`/`TenantID` 与模型；子运行记录写入 `runs` 表（`parent_run_id` 非空），会出现在会话 runs 列表，但配额与 `agentctl cost` 聚合排除子运行，其用量由父 Loop 累加进父运行。
+- `finishSubRun` 使用脱离父取消的独立 5 秒上下文写终态，父运行被取消时子运行也能落终态。
+- 达到 `maxSubAgentDepth=2` 时，`coding.Agent.Run` 会把 `spawn_agent` 从工具列表移除，直接调用也会返回 `IsError`。

@@ -13,7 +13,7 @@ ZVV 是一个面向开发者的 AI Coding Agent 后端平台，提供：
 - **记忆与多 Agent**：会话/长期记忆、上下文压缩与摘要、`spawn_agent` 子 Agent 委托；
 - **评测与可观测**：评测框架、回归对比、OTel Tracing/Metrics、成本报表、k8s 多节点部署与运维文档。
 
-技术栈：Go 1.27、gin、gRPC/OTel、PostgreSQL 16 + pgvector、Redis、Kafka（kafka-go）、官方 MCP Go SDK（`github.com/modelcontextprotocol/go-sdk/mcp`）、Docker CLI。
+技术栈：Go、gin、gRPC/OTel、PostgreSQL 16 + pgvector、Redis、Kafka、官方 MCP Go SDK（`github.com/modelcontextprotocol/go-sdk/mcp`）、Docker CLI。
 
 ## 2. 架构总览
 
@@ -60,9 +60,7 @@ cmd/agent-worker（副本 × 并发消费者）
 | `cmd/evaluator/main.go` | 评测器 | `-mode agent`：JSONL 用例评测（contains/regex/tool_used/llm_judge），`-baseline` 做回归对比（有 regression 时非 0 退出）；`-mode retrieval`：Recall@k / NDCG@k / MRR |
 | `cmd/agentctl/main.go` | 运维 CLI | `replay -run <id> [-fresh] [-model <m>]`（从 checkpoint 续跑或丢弃 checkpoint+旧事件重跑；`-fresh` 同时级联清理子运行的行/checkpoint/事件）；`cost [-since 24h]`（按 tenant/agent 聚合顶层 runs（排除子运行）、token、费用）；`tenant list/set/delete` 与 `mcp list/set/delete`（管理数据库中的租户与 MCP 配置） |
 
-> 注意：当前网关和 worker 都以 blank import 方式注册 Agent（`_ "zvv/agents/coding"`、`_ "zvv/agents/explorer"`），新增 Agent 时需同步加入。
->
-> 各可执行入口暴露的 HTTP 路由（gateway/worker 健康检查/retrieval）、运维 CLI 与评测器的完整说明见 `docs/http-api.md`。
+> 注意：当前网关和 worker 都以 blank import 方式注册 Agent，新增 Agent 时需同步加入。
 
 ### 3.2 `agents/` — Agent 实现（可扩展多个）
 
@@ -175,18 +173,6 @@ cmd/agent-worker（副本 × 并发消费者）
 - `llm.go`：`LLMConfig.ToLLM()` 转为 `llm.GatewayConfig`，并对 YAML 中只覆盖了 URL/key 的 provider 自动推断 `type` 与默认 `base_url`：`anthropic`→anthropic；`openai`/`deepseek`/`qwen`/`kimi`/`moonshot`/`gemini`→openai（OpenAI 兼容协议）。`Default()` 内置 6 家 provider（anthropic/openai/deepseek/qwen/kimi/gemini），密钥分别取 `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`DEEPSEEK_API_KEY`/`DASHSCOPE_API_KEY`（或 `QWEN_API_KEY`）/`MOONSHOT_API_KEY`（或 `KIMI_API_KEY`）/`GEMINI_API_KEY`（或 `GOOGLE_API_KEY`）；默认模型含 `deepseek-flash`（默认模型）/`deepseek-v4-pro`、`qwen-max/qwen-plus/qwen-turbo`、`kimi-k2-turbo-preview/moonshot-v1-8k`、`gemini-2.5-pro/gemini-2.5-flash` 及各默认 fallback 链（单价为示例价，按需在配置覆盖）。
   - **注意**：YAML 中 provider 条目属于 map value 结构体，覆盖时会整体替换默认值（所以 configmap 中写全了 type/base_url/api_key）。
 
-### 3.4 其他目录
-
-| 路径 | 说明 |
-| --- | --- |
-| `migrations/` | 嵌入式 SQL 迁移（`embed.go`）：`0001_init.sql`（sessions/runs/session_events/run_checkpoints/tool_audit/task_leases）、`0002_memory.sql`（vector 扩展 + memories）、`0003_retrieval.sql`（docs/chunks/queries/feedback）、`0004_tenant_mcp_config.sql`（tenants/mcp_servers 配置表，并幂等插入默认 dev/dev-key 租户）、`0005_sub_run_lifecycle.sql`（runs.parent_run_id 列 + 索引，标记子运行）。每次启动 `session.NewPostgresStore` 自动应用未执行迁移 |
-| `deploy/Dockerfile` | 多阶段构建 gateway / agent-worker / retrieval / agentctl 到同一镜像（`zvv:latest`） |
-| `deploy/sandbox/Dockerfile` | 沙箱镜像 `zvv-sandbox-go:1.27`（golang:1.27-alpine + git + ca-certificates） |
-| `deploy/k8s/` | namespace、configmap（内嵌 config.yaml，使用 `${ENV}` 占位）、secret.example、gateway/worker/retrieval Deployment+Service、HPA、PDB、NetworkPolicy、kustomization。worker 通过 hostPath 挂载 `/var/run/docker.sock` 与 `/var/lib/zvv/sandbox` 使用本地 Docker 沙箱 |
-| `evals/` | 示例评测数据集：`coding_cases.jsonl`、`retrieval_cases.jsonl` |
-| `docs/` | `architecture.md`（本文件）、`http-api.md`（所有 HTTP 路由、运维 CLI、评测器与检索服务说明）、`flows.md`（服务端启动与请求执行流程图）、`sla.md`（SLA 与可靠性机制）、`runbook.md`（故障预案/回放/回滚）、`observability.md`（span 规范、指标、成本计量、评测用法） |
-| `config.example.yaml` | 完整配置示例（含 LLM 各家 provider、embedding、retrieval、sandbox、observability；租户与 MCP 配置在数据库表中，不在该文件） |
-
 ## 4. 关键流程
 
 ### 4.1 一次任务（Run）的生命周期
@@ -235,7 +221,7 @@ cmd/agent-worker（副本 × 并发消费者）
 
 # 5. 构建、测试与运行命令
 
-本地依赖：Postgres（含 pgvector 扩展，默认 `postgres://postgres:123456@localhost:5432/postgres?sslmode=disable`）、Redis（`localhost:6379`）、Kafka（`localhost:9092`，KRaft）、Docker（沙箱）。
+本地依赖：Postgres（含 pgvector 扩展）、Redis（`localhost:6379`）、Kafka（`localhost:9092`，KRaft）、Docker（沙箱）。
 
 ### 5.1 构建与静态检查
 
@@ -269,12 +255,6 @@ go test ./pkg/memory/ ./pkg/retrieval/
 # 需要本地 Docker + 沙箱镜像 zvv-sandbox-go:1.27 的集成测试
 go test ./pkg/sandbox/ ./agents/coding/
 ```
-
-测试依赖说明：
-
-- `pkg/memory`、`pkg/retrieval` 的集成测试在 Postgres 不可连接时 `t.Skip`；`pkg/sandbox`、`agents/coding` 在 Docker 不可用时 `t.Skip`。
-- **沙箱镜像必须事先构建**：`zvv-sandbox-go:1.27` 不存在时，`pkg/sandbox`、`agents/coding` 会尝试从远程拉取同名镜像并失败（不是 skip），请先执行 5.1 的沙箱镜像构建命令。
-- 测试不得依赖真实 LLM API key（使用 httptest / 脚本化网关，见 `pkg/llm/provider_test.go`、`agents/coding/agent_test.go`）。
 
 ### 5.3 本地运行
 
@@ -323,26 +303,25 @@ kubectl apply -k deploy/k8s
 - **新增 LLM Provider**
   - 实现 `llm.Provider`（`Name/Chat/ChatStream`），复用 `pkg/llm/sse.go` 的 `readSSE` 与 `APIError`，统一填充 `Usage` 与 `StopReason`；流式必须发送 `StreamMessageEnd{Response, Usage}`。
   - 在 `llm.NewGateway` 的 `switch pc.Type` 中注册类型；在 `config.Default().LLM.Providers` / `Models` 增加配置；如需自动推断，在 `pkg/config/llm.go` 补充。
-- **新增数据库迁移**：在 `migrations/` 新增 `000N_<name>.sql`（不要修改已应用的文件）；启动任一使用 `session.NewPostgresStore` 的服务会自动应用。
-- **新增 Redis/事件相关行为**：使用 `pkg/platform/notify` 的约定（事件频道 `zvv:events:<sessionID>`、取消频道/键），避免散落硬编码 key。
+- **新增数据库迁移**：在 `migrations/` 新增（不要修改已应用的文件）；启动任一使用 `session.NewPostgresStore` 的服务会自动应用。
+- **新增 Redis/事件相关行为**：使用 `pkg/platform/notify` 的约定，避免散落硬编码 key。
 - **评测用例**：向 `evals/*.jsonl` 追加一行一个 JSON（`id/agent/prompt/grader/...`）；grader 支持 `contains/regex/tool_used/llm_judge`。
 
 ## 7. 已知限制与注意事项
 
-- 本机未默认配置 LLM API key；无 key 时 evaluator/worker 的真实 LLM 调用会失败，可用 httptest/脚本化网关测试（见 `pkg/llm/provider_test.go`、`agents/coding/agent_test.go`）。
-- `embedding.provider` 默认 `hash`（本地确定性向量），生产可切 `openai`（维度需保持 1536，与 pgvector 列定义一致）。
+- 本机未默认配置 LLM API key；无 key 时 evaluator/worker 的真实 LLM 调用会失败，可用 httptest/脚本化网关测试。
+- `embedding.provider` 默认 `hash`（本地确定性向量），生产可切 `openai`（维度需保持与 pgvector 列定义一致）。
 - 沙箱当前只有 Docker 驱动；k8s 部署依赖节点 Docker（挂载 `docker.sock`）与会话工作区 hostPath，生产建议迁移到 Kubernetes Job + gVisor，并补充磁盘配额。
-- MCP 目前只做 **Client 方向**（worker 按数据库 `mcp_servers` 表中的启用记录接入外部 MCP Server 并把工具并入注册中心；配置每 30s 热更新，无需重启 worker），本项目自身尚未以 MCP Server 形式对外暴露工具。MCP 工具默认 `RiskConfirm`（仅 `annotations.ReadOnlyHint=true` 时 Safe），需要配置 `worker.auto_approve: true` 或自定义 Approver 才能自动执行。
 - 会话工作区持久化依赖节点本地磁盘（跨节点不可见）；同一 session 的续跑最好粘性调度或改用对象存储/共享卷。
 - `ensureTopics` 以任务 topic 12 分区创建；worker 总消费者数（副本 × `worker.concurrency`）超过分区数时多余消费者空闲。
-- 子运行仍同步执行在父 run 内（受父 `RunTimeout` 与 `spawn_agent` 5 分钟工具超时约束），不支持并行子 Agent 或超出父 run 存活时间的子任务；子运行行会出现在会话 runs 列表与 `GET /api/v1/runs/:id`（带 `parent_run_id`），但配额与成本聚合排除子运行。子 run 的事件仍以子 run id 落库，父 run 的 SSE 流不推送子事件（可经会话事件接口查询）。
+- 子运行仍同步执行在父 run 内（受父 `RunTimeout` 与 `spawn_agent` 5 分钟工具超时约束）；子运行行会出现在会话 runs 列表，但配额与成本聚合排除子运行。子 run 的事件仍以子 run id 落库，父 run 的 SSE 流不推送子事件（可经会话事件接口查询）。
 - 事件会同时写 Postgres、Redis Pub/Sub 与 Kafka `agent.events`（best-effort），高频 `text.delta` 也会落库，量大时可考虑批量化或仅持久化里程碑事件。
-- 工具注册中心不允许同名重复注册；Coding Agent 通过「已存在则跳过」实现幂等注册，避免多 task 并发 build 时冲突。
+- 工具注册中心不允许同名重复注册；实现幂等注册，避免多 task 并发 build 时冲突。
 
 ## 8. 相关文档
 
-- `docs/http-api.md`：所有 HTTP 路由（gateway `:8081`、worker `:8087/healthz`、retrieval `:8088`）、`agentctl`（replay/cost）、`evaluator`（agent/retrieval 模式）的请求/响应、参数与行为说明
-- `docs/flows.md`：服务端启动（gateway/agent-worker/retrieval）与客户端请求执行（入队/Agent Loop/SSE/取消/失败恢复）的 Mermaid 流程图
+- `docs/http-api.md`：所有 HTTP 路由的请求/响应、参数与行为说明
+- `docs/flows.md`：服务端启动与客户端请求执行（入队/Agent Loop/SSE/取消/失败恢复）的 Mermaid 流程图
 - `docs/observability.md`：Tracing span 层级、Metrics 列表、成本/token 计量、评测与检索反馈闭环
 - `docs/sla.md`：可用性目标、SLA 定义、可靠性机制、告警阈值
 - `docs/runbook.md`：故障预案（模型方故障、Kafka 积压、沙箱泄漏、DB/Redis 故障、回放/回滚）
